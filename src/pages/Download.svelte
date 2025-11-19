@@ -27,6 +27,7 @@
   import { homeDir } from '@tauri-apps/api/path'
 
   const tr = (k: string, params?: Record<string, any>) => $t(k, params)
+  const fileWalletMap = new Map();
 
  // Auto-detect protocol based on file metadata
   let detectedProtocol: 'WebRTC' | 'Bitswap' | null = null
@@ -36,7 +37,7 @@
     paymentService.initialize();
 
     initDownloadTelemetry()
-
+ 
     // Listen for multi-source download events
     const setupEventListeners = async () => {
       // Listen for BitTorrent events
@@ -90,10 +91,6 @@
         }
       });
 
-      // Cleanup torrent listener
-      onDestroy(() => {
-        unlistenTorrentEvent();
-      });
       try {
         const unlistenProgress = await listen('multi_source_progress_update', (event) => {
           const progress = event.payload as MultiSourceProgress
@@ -162,76 +159,89 @@
           showNotification(`Multi-source download failed: ${data.error}`, 'error')
         })
 
-        const unlistenBitswapProgress = await listen('bitswap_chunk_downloaded', (event) => {
+        const unlistenBitswapProgress = await listen('bitswap_chunk_downloaded', async (event) => {
           const progress = event.payload as {
-                fileHash: string;
-                chunkIndex: number;
-                totalChunks: number;
-                chunkSize: number;
-            };
+            fileHash: string;
+            chunkIndex: number;
+            totalChunks: number;
+            chunkSize: number;
+          };
 
-            files.update(f => f.map(file => {
-                if (file.hash === progress.fileHash) {
-                    const downloadedChunks = new Set(file.downloadedChunks || []);
-                    
-                    if (downloadedChunks.has(progress.chunkIndex)) {
-                        return file; // Already have this chunk, do nothing.
-                    }
-                    downloadedChunks.add(progress.chunkIndex);
-                    const newSize = downloadedChunks.size;
+          // 1️⃣ First, update store synchronously (no await here)
+          let updatedFile: any = null;
 
-                    let bitswapStartTime = file.downloadStartTime;
-                    if (newSize === 1) {
-                        // This is the first chunk, start the timer
-                        bitswapStartTime = Date.now();
-                    }
+          files.update((filesArr) =>
+            filesArr.map((file) => {
+              if (file.hash !== progress.fileHash) return file;
 
-                    let speed = file.speed || '0 B/s';
-                    let eta = file.eta || 'N/A';
+              const downloadedChunks = new Set(file.downloadedChunks || []);
+              if (downloadedChunks.has(progress.chunkIndex)) return file; // Already got it
 
-                    if (bitswapStartTime) {
-                        const elapsedTimeMs = Date.now() - bitswapStartTime;
-                        
-                        // We have downloaded `newSize - 1` chunks since the timer started.
-                        const downloadedBytesSinceStart = (newSize - 1) * progress.chunkSize;
-                        
-                        if (elapsedTimeMs > 500) { // Get a better average over a short time.
-                            const speedBytesPerSecond = downloadedBytesSinceStart > 0 ? (downloadedBytesSinceStart / elapsedTimeMs) * 1000 : 0;
-                            
-                            if (speedBytesPerSecond < 1000) {
-                                speed = `${speedBytesPerSecond.toFixed(0)} B/s`;
-                            } else if (speedBytesPerSecond < 1000 * 1000) {
-                                speed = `${(speedBytesPerSecond / 1000).toFixed(2)} KB/s`;
-                            } else {
-                                speed = `${(speedBytesPerSecond / (1000 * 1000)).toFixed(2)} MB/s`;
-                            }
+              downloadedChunks.add(progress.chunkIndex);
 
-                            const remainingChunks = progress.totalChunks - newSize;
-                            if (speedBytesPerSecond > 0) {
-                                const remainingBytes = remainingChunks * progress.chunkSize;
-                                const etaSeconds = remainingBytes / speedBytesPerSecond;
-                                eta = `${Math.round(etaSeconds)}s`;
-                            } else {
-                                eta = 'N/A';
-                            }
-                        }
-                    }
-                    
-                    const percentage = (newSize / progress.totalChunks) * 100;
-                    
-                    return {
-                        ...file,
-                        progress: percentage,
-                        status: 'downloading' as const,
-                        downloadedChunks: Array.from(downloadedChunks),
-                        totalChunks: progress.totalChunks,
-                        downloadStartTime: bitswapStartTime,
-                        speed: speed,
-                        eta: eta,
-                    };
+              const newSize = downloadedChunks.size;
+
+              let bitswapStartTime = file.downloadStartTime;
+              if (newSize === 1) bitswapStartTime = Date.now();
+
+              let speed = file.speed || '0 B/s';
+              let eta = file.eta || 'N/A';
+
+              if (bitswapStartTime) {
+                const elapsedTimeMs = Date.now() - bitswapStartTime;
+                const downloadedBytesSinceStart = (newSize - 1) * progress.chunkSize;
+
+                if (elapsedTimeMs > 500) {
+                  const speedBytesPerSecond =
+                    downloadedBytesSinceStart > 0 ? (downloadedBytesSinceStart / elapsedTimeMs) * 1000 : 0;
+
+                  if (speedBytesPerSecond < 1_000) speed = `${speedBytesPerSecond.toFixed(0)} B/s`;
+                  else if (speedBytesPerSecond < 1_000_000)
+                    speed = `${(speedBytesPerSecond / 1_000).toFixed(2)} KB/s`;
+                  else speed = `${(speedBytesPerSecond / 1_000_000).toFixed(2)} MB/s`;
+
+                  const remainingChunks = progress.totalChunks - newSize;
+                  if (speedBytesPerSecond > 0) {
+                    const remainingBytes = remainingChunks * progress.chunkSize;
+                    const etaSeconds = remainingBytes / speedBytesPerSecond;
+                    eta = `${Math.round(etaSeconds)}s`;
+                  }
                 }
-                return file;
-            }));
+              }
+
+              const percentage = (newSize / progress.totalChunks) * 100;
+
+              updatedFile = {
+                ...file,
+                progress: percentage,
+                status: 'downloading' as const,
+                downloadedChunks: Array.from(downloadedChunks),
+                totalChunks: progress.totalChunks,
+                downloadStartTime: bitswapStartTime,
+                speed,
+                eta,
+              };
+
+              return updatedFile;
+            })
+          );
+
+          // 2️⃣ Then, do async work outside of update
+          if (updatedFile) {
+            const seederWalletAddr = fileWalletMap.get(progress.fileHash);
+            try {
+              // Fire blockchain payment for this chunk
+              const result = await paymentService.processDownloadChunkPayment(
+                seederWalletAddr,
+                0.000003,
+                progress.fileHash,
+                progress.chunkIndex
+              );
+              console.log(`💰 Chunk ${progress.chunkIndex} paid successfully`, result);
+            } catch (err) {
+              console.error('❌ Chunk payment failed:', err);
+            }
+          }
         });
 
         const unlistenDownloadCompleted = await listen('file_content', async (event) => {
@@ -257,33 +267,34 @@
                 const seederPeerId = completedFile.seederAddresses?.[0];
                 const seederWalletAddress = paymentService.isValidWalletAddress(completedFile.seederAddresses?.[0])
                   ? completedFile.seederAddresses?.[0]!
-                  : null;                if (!seederWalletAddress) {
-                  console.warn('Skipping Bitswap payment due to missing or invalid uploader wallet address', {
-                      file: completedFile.name,
-                      seederAddresses: completedFile.seederAddresses
-                  });
-                  showNotification('Payment skipped: missing uploader wallet address', 'warning');
+                  : null;                
+                  if (!seederWalletAddress) {
+                  // console.warn('Skipping Bitswap payment due to missing or invalid uploader wallet address', {
+                  //     file: completedFile.name,
+                  //     seederAddresses: completedFile.seederAddresses
+                  // });
+                  // showNotification('Payment skipped: missing uploader wallet address', 'warning');
               } else {
                     try {
-                        const paymentResult = await paymentService.processDownloadPayment(
-                            completedFile.hash,
-                            completedFile.name,
-                            completedFile.size,
-                            seederWalletAddress,
-                            seederPeerId
-                        );
+                        // const paymentResult = await paymentService.processDownloadPayment(
+                        //     completedFile.hash,
+                        //     completedFile.name,
+                        //     completedFile.size,
+                        //     seederWalletAddress,
+                        //     seederPeerId
+                        // );
 
-                        if (paymentResult.success) {
-                            paidFiles.add(completedFile.hash); // Mark as paid
-                            console.log(`✅ Bitswap payment processed: ${paymentAmount.toFixed(6)} Chiral to ${seederWalletAddress} (peer: ${seederPeerId})`);
-                            showNotification(
-                                `Download complete! Paid ${paymentAmount.toFixed(4)} Chiral`,
-                                'success'
-                            );
-                        } else {
-                            console.error('Bitswap payment failed:', paymentResult.error);
-                            showNotification(`Payment failed: ${paymentResult.error}`, 'warning');
-                        }
+                        // if (paymentResult.success) {
+                        //     paidFiles.add(completedFile.hash); // Mark as paid
+                        //     console.log(`✅ Bitswap payment processed: ${paymentAmount.toFixed(6)} Chiral to ${seederWalletAddress} (peer: ${seederPeerId})`);
+                        //     showNotification(
+                        //         `Download complete! Paid ${paymentAmount.toFixed(4)} Chiral`,
+                        //         'success'
+                        //     );
+                        // } else {
+                        //     console.error('Bitswap payment failed:', paymentResult.error);
+                        //     showNotification(`Payment failed: ${paymentResult.error}`, 'warning');
+                        // }
                     } catch (error) {
                         console.error('Error processing Bitswap payment:', error);
                         showNotification(`Payment failed: ${error instanceof Error ? error.message : 'Unknown error'}`, 'warning');
@@ -809,8 +820,12 @@ const unlistenWebRTCComplete = await listen('webrtc_download_complete', async (e
       // Pass encryption info to the download item
       isEncrypted: metadata.isEncrypted,
       manifest: metadata.manifest ? JSON.parse(metadata.manifest) : null,
-      cids: metadata.cids // IMPORTANT: Pass CIDs for Bitswap downloads
+      cids: metadata.cids, // IMPORTANT: Pass CIDs for Bitswap downloads
+      seederWalletAddr: metadata.uploaderAddress
     }
+
+    console.log('uploader addy:', metadata.uploaderAddress);
+    fileWalletMap.set(metadata.fileHash, metadata.uploaderAddress)
 
     console.log('📦 Created new file for queue:', newFile)
     downloadQueue.update((queue) => [...queue, newFile])

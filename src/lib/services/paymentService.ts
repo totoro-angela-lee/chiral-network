@@ -11,7 +11,7 @@
 import { wallet, transactions, type Transaction } from "$lib/stores";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
-import { reputationService } from './reputationService';
+import { reputationService } from "./reputationService";
 
 // type FullNetworkStats = {
 //   network_difficulty: number
@@ -40,7 +40,9 @@ function saveTransactionsToStorage(txs: Transaction[]) {
   try {
     const serialized = JSON.stringify(txs);
     localStorage.setItem("chiral_transactions", serialized);
-    console.log(`💾 Saved ${txs.length} transactions to localStorage (${(serialized.length / 1024).toFixed(2)} KB)`);
+    console.log(
+      `💾 Saved ${txs.length} transactions to localStorage (${(serialized.length / 1024).toFixed(2)} KB)`
+    );
   } catch (error) {
     console.error("Failed to save transactions to localStorage:", error);
   }
@@ -70,8 +72,10 @@ function loadTransactionsFromStorage(): Transaction[] {
       ...tx,
       date: new Date(tx.date),
     }));
-    
-    console.log(`📬 Loaded ${transactions.length} transactions from localStorage`);
+
+    console.log(
+      `📬 Loaded ${transactions.length} transactions from localStorage`
+    );
     return transactions;
   } catch (error) {
     console.error("Failed to load transactions from localStorage:", error);
@@ -138,7 +142,7 @@ export class PaymentService {
 
     const sizeInMB = fileSizeInBytes / (1024 * 1024);
     const cost = sizeInMB * dynamicPricePerMb;
-    
+
     // Ensure minimum cost of 0.0001 Chiral for any file download
     const minimumCost = 0.0001;
     const finalCost = Math.max(cost, minimumCost);
@@ -149,7 +153,7 @@ export class PaymentService {
       pricePerMB: dynamicPricePerMb.toFixed(8),
       calculatedCost: cost.toFixed(8),
       minimumCost: minimumCost.toFixed(8),
-      finalCost: finalCost.toFixed(8)
+      finalCost: finalCost.toFixed(8),
     });
 
     return parseFloat(finalCost.toFixed(8));
@@ -179,7 +183,7 @@ export class PaymentService {
         difficulty: network_difficulty,
         hashrate: network_hashrate,
         miners: active_miners,
-        power: power_usage
+        power: power_usage,
       });
 
       if (network_hashrate <= 0) {
@@ -376,43 +380,60 @@ export class PaymentService {
       // Get our own peer ID first for the issuer_id
       let downloaderPeerId = currentWallet.address; // Fallback to wallet address
       try {
-        downloaderPeerId = await invoke<string>('get_peer_id');
+        downloaderPeerId = await invoke<string>("get_peer_id");
         console.log("📊 Got downloader peer ID:", downloaderPeerId);
       } catch (err) {
-        console.warn("Could not get peer ID for issuer_id, using wallet address:", err);
+        console.warn(
+          "Could not get peer ID for issuer_id, using wallet address:",
+          err
+        );
       }
 
       // Publish reputation verdict using signed message system (see docs/SIGNED_TRANSACTION_MESSAGES.md)
       try {
-        console.log("📊 Attempting to publish reputation verdict for downloader→seeder");
+        console.log(
+          "📊 Attempting to publish reputation verdict for downloader→seeder"
+        );
         console.log("📊 seederPeerId:", seederPeerId);
         console.log("📊 seederAddress:", seederAddress);
         console.log("📊 Using target_id:", seederPeerId || seederAddress);
         console.log("📊 Using issuer_id:", downloaderPeerId);
-        
+
         await reputationService.publishVerdict({
           target_id: seederPeerId || seederAddress,
           tx_hash: transactionHash,
-          outcome: 'good',
+          outcome: "good",
           details: `Successful payment for file: ${fileName}`,
-          metric: 'transaction',
+          metric: "transaction",
           issued_at: Math.floor(Date.now() / 1000),
           issuer_id: downloaderPeerId,
           issuer_seq_no: transactionId,
         });
-        
-        console.log("✅ Published good reputation verdict for seeder:", seederPeerId || seederAddress);
+
+        console.log(
+          "✅ Published good reputation verdict for seeder:",
+          seederPeerId || seederAddress
+        );
       } catch (reputationError) {
-        console.error("❌ Failed to publish reputation verdict:", reputationError);
+        console.error(
+          "❌ Failed to publish reputation verdict:",
+          reputationError
+        );
         // Don't fail the payment if reputation update fails
       }
 
       // Notify backend about the payment - this will send P2P message to the seeder
       try {
-        console.log("📤 Sending payment notification with downloaderPeerId:", downloaderPeerId);
+        console.log(
+          "📤 Sending payment notification with downloaderPeerId:",
+          downloaderPeerId
+        );
         console.log("📤 Type of downloaderPeerId:", typeof downloaderPeerId);
-        console.log("📤 Is downloaderPeerId a peer ID?", downloaderPeerId?.startsWith('12D3Koo'));
-        
+        console.log(
+          "📤 Is downloaderPeerId a peer ID?",
+          downloaderPeerId?.startsWith("12D3Koo")
+        );
+
         await invoke("record_download_payment", {
           fileHash,
           fileName,
@@ -442,6 +463,100 @@ export class PaymentService {
         success: false,
         error:
           error instanceof Error ? error.message : "Unknown error occurred",
+      };
+    }
+  }
+
+  static async processDownloadChunkPayment(
+    seederAddress: string,
+    amount: number,
+    fileHash: string,
+    chunkIndex: number
+  ): Promise<{ success: boolean; transactionHash?: string; error?: string }> {
+    try {
+      if (!this.isValidWalletAddress(seederAddress)) {
+        return { success: false, error: "Invalid seeder wallet address" };
+      }
+
+      if (!this.hasSufficientBalance(amount)) {
+        return {
+          success: false,
+          error: "Insufficient balance for chunk payment",
+        };
+      }
+
+      const currentWallet = get(wallet);
+      let transactionHash = "";
+
+      try {
+        const result = await invoke<string>("process_download_payment", {
+          uploaderAddress: seederAddress,
+          price: amount,
+        });
+        if (!result || typeof result !== "string") {
+          throw new Error(
+            "Chunk payment request did not return a transaction hash"
+          );
+        }
+        transactionHash = result;
+      } catch (chainError: unknown) {
+        // Always reduce error to a printable string
+        let errMsg: string;
+
+        if (chainError instanceof Error) {
+          errMsg = chainError.message;
+        } else if (typeof chainError === "string") {
+          errMsg = chainError;
+        } else {
+          try {
+            errMsg = JSON.stringify(chainError);
+          } catch {
+            errMsg = "Unknown non-serializable error";
+          }
+        }
+
+        console.error("❌ Ethereum chunk payment transaction failed:", errMsg);
+
+        return {
+          success: false,
+          error: errMsg || "On-chain chunk payment failed",
+        };
+      }
+
+      // Update wallet and transactions locally
+      const newBalance = parseFloat(
+        (currentWallet.balance - amount).toFixed(8)
+      );
+      wallet.update((w) => {
+        const updated = { ...w, balance: newBalance };
+        saveWalletToStorage(updated);
+        return updated;
+      });
+
+      const newTransaction: Transaction = {
+        id: Date.now(), // Use timestamp for a simple unique ID for chunks
+        type: "sent",
+        amount: amount,
+        to: seederAddress,
+        from: currentWallet.address,
+        txHash: transactionHash,
+        date: new Date(),
+        description: `Chunk payment: ${fileHash.substring(0, 10)}... #${chunkIndex}`,
+        status: "success",
+      };
+
+      transactions.update((txs) => {
+        const updated = [newTransaction, ...txs];
+        saveTransactionsToStorage(updated);
+        return updated;
+      });
+
+      return { success: true, transactionHash };
+    } catch (error) {
+      console.error("Error processing chunk payment:", error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : "Unknown error",
       };
     }
   }
@@ -532,34 +647,48 @@ export class PaymentService {
       // Get our own peer ID first for the issuer_id
       let seederPeerId = currentWallet.address; // Fallback to wallet address
       try {
-        seederPeerId = await invoke<string>('get_peer_id');
+        seederPeerId = await invoke<string>("get_peer_id");
         console.log("📊 Got seeder peer ID:", seederPeerId);
       } catch (err) {
-        console.warn("Could not get peer ID for issuer_id, using wallet address:", err);
+        console.warn(
+          "Could not get peer ID for issuer_id, using wallet address:",
+          err
+        );
       }
 
       // Publish reputation verdict using signed message system (see docs/SIGNED_TRANSACTION_MESSAGES.md)
       try {
-        console.log("📊 Attempting to publish reputation verdict for seeder→downloader");
+        console.log(
+          "📊 Attempting to publish reputation verdict for seeder→downloader"
+        );
         console.log("📊 downloaderPeerId:", downloaderPeerId);
         console.log("📊 downloaderAddress:", downloaderAddress);
-        console.log("📊 Using target_id:", downloaderPeerId || downloaderAddress);
+        console.log(
+          "📊 Using target_id:",
+          downloaderPeerId || downloaderAddress
+        );
         console.log("📊 Using issuer_id:", seederPeerId);
-        
+
         await reputationService.publishVerdict({
           target_id: downloaderPeerId || downloaderAddress,
           tx_hash: transactionHash || null,
-          outcome: 'good',
+          outcome: "good",
           details: `Payment received for file: ${fileName}`,
-          metric: 'transaction',
+          metric: "transaction",
           issued_at: Math.floor(Date.now() / 1000),
           issuer_id: seederPeerId,
           issuer_seq_no: transactionId,
         });
-        
-        console.log("✅ Published good reputation verdict for downloader:", downloaderPeerId || downloaderAddress);
+
+        console.log(
+          "✅ Published good reputation verdict for downloader:",
+          downloaderPeerId || downloaderAddress
+        );
       } catch (reputationError) {
-        console.error("❌ Failed to publish reputation verdict:", reputationError);
+        console.error(
+          "❌ Failed to publish reputation verdict:",
+          reputationError
+        );
         // Don't fail the payment if reputation update fails
       }
 

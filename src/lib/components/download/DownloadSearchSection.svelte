@@ -393,6 +393,11 @@
       return;
     }
 
+    if (selectedProtocol == 'bitswap') {
+      dispatch('download', metadata);
+      return;
+    }
+
     selectedFile = metadata;
     autoSelectionInfo = null;  // Clear previous auto-selection info
 
