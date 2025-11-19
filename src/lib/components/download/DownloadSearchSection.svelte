@@ -15,6 +15,7 @@
   import { dhtSearchHistory, type SearchHistoryEntry, type SearchStatus } from '$lib/stores/searchHistory';
   import PeerSelectionModal, { type PeerInfo } from './PeerSelectionModal.svelte';
   import PeerSelectionService from '$lib/services/peerSelectionService';
+  import { walletService } from '$lib/wallet';
 
   type ToastType = 'success' | 'error' | 'info' | 'warning';
   type ToastPayload = { message: string; type?: ToastType; duration?: number; };
@@ -420,6 +421,9 @@
 
         return {
           peerId: seederId,
+          // TODO: The wallet address should be retrieved from the DHT metadata alongside the peerId.
+          // Using a placeholder for now. Replace with actual data when available.
+          walletAddress: '0xe1ecd7081a99eec4de9f430150666ae028af4a2a', // Placeholder, replace with real address
           latency_ms: metrics?.latency_ms,
           bandwidth_kbps: metrics?.bandwidth_kbps,
           reliability_score: metrics?.reliability_score ?? 0.5,
@@ -541,58 +545,72 @@
       return
     }
 
-    // Get selected peers and their allocations from availablePeers
-    const selectedPeers = availablePeers
-      .filter(p => p.selected)
-      .map(p => p.peerId);
+    const selectedPeers = availablePeers.filter(p => p.selected);
+    if (selectedPeers.length === 0) {
+      pushMessage('No peers selected for download.', 'warning');
+      return;
+    }
 
-    const peerAllocation = availablePeers
-      .filter(p => p.selected)
-      .map(p => ({
-        peerId: p.peerId,
-        percentage: p.percentage
-      }));
+    pushMessage(`Processing payments for ${selectedPeers.length} peers...`, 'info');
 
-    // Log transparency info for auto-selection
-    if (peerSelectionMode === 'auto' && autoSelectionInfo) {
-      autoSelectionInfo.forEach((info, index) => {
-        console.log(`📊 Auto-selected peer ${index + 1}:`, {
-          peerId: info.peerId.slice(0, 12),
-          score: info.score.toFixed(3),
-          allocation: `${availablePeers.find(p => p.peerId === info.peerId)?.percentage}%`,
-          metrics: info.metrics
-        });
+    try {
+      const paymentPromises = selectedPeers.map(peer => {
+        const fileSizeMb = (selectedFile!.fileSize || 0) / 1024 / 1024;
+        const peerCost = fileSizeMb * peer.price_per_mb;
+        
+        let paymentAmount = 0;
+        if (peerSelectionMode === 'manual') {
+          paymentAmount = peerCost * (peer.percentage / 100);
+        } else {
+          // In auto mode, cost is split equally among selected peers
+          paymentAmount = peerCost / selectedPeers.length;
+        }
+
+        if (paymentAmount <= 0) {
+          console.log(`Skipping zero-cost payment to peer ${peer.peerId}`);
+          return Promise.resolve({ peerId: peer.peerId, txHash: null });
+        }
+
+        console.log(`Sending ${paymentAmount.toFixed(6)} CHR to ${peer.walletAddress} for peer ${peer.peerId}`);
+        return walletService.sendTransaction(peer.walletAddress, paymentAmount)
+          .then(txHash => ({ peerId: peer.peerId, txHash }));
       });
 
-      pushMessage(
-        `Auto-selected ${selectedPeers.length} peers with score-weighted distribution`,
-        'success',
-        3000
-      );
-    }
+      const paymentResults = await Promise.all(paymentPromises);
+      
+      pushMessage('All payments sent successfully! Starting download...', 'success');
 
-    // Route download based on selected protocol
-    if (selectedProtocol === 'http') {
-      // HTTP download flow
-      await handleHttpDownload(selectedFile, selectedPeers);
-    } else {
-      // WebRTC download flow (existing)
-      console.log(`🔍 DEBUG: Initiating ${selectedProtocol} download for file: ${selectedFile.fileName}`);
+      const peerAllocations = selectedPeers.map(p => {
+        const payment = paymentResults.find(res => res.peerId === p.peerId);
+        return {
+          peerId: p.peerId,
+          percentage: p.percentage,
+          paymentTxHash: payment?.txHash, // Include payment transaction hash
+        };
+      });
 
-      const fileWithSelectedPeers: FileMetadata & { peerAllocation?: any[] } = {
+      const fileWithDownloadInfo = {
         ...selectedFile,
-        seeders: selectedPeers,  // Override with selected peers
-        peerAllocation
+        seeders: selectedPeers.map(p => p.peerId),
+        peerAllocation: peerAllocations,
+        downloadProtocol: selectedProtocol,
       };
 
-      // Dispatch to parent (Download.svelte)
-      dispatch('download', fileWithSelectedPeers);
+      // Dispatch to parent (Download.svelte) to handle the actual download process
+      dispatch('download', fileWithDownloadInfo);
+
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      console.error('Payment failed, aborting download:', error);
+      pushMessage(`Payment failed: ${errorMessage}. Download aborted.`, 'error', 6000);
+      // Do not proceed with the download if payment fails
+      return;
     }
+
 
     // Close modal and reset state
     showPeerSelectionModal = false;
     selectedFile = null;
-    pushMessage(`Starting ${selectedProtocol.toUpperCase()} download with ${selectedPeers.length} selected peer${selectedPeers.length === 1 ? '' : 's'}`, 'info', 3000);
   }
 
   // Handle HTTP download

@@ -1,6 +1,7 @@
 <script context="module" lang="ts">
   export interface PeerInfo {
     peerId: string;
+    walletAddress: string;
     location?: string;
     latency_ms?: number;
     bandwidth_kbps?: number;
